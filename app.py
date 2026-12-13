@@ -1,5 +1,7 @@
 import html
 import json
+import secrets
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -104,20 +106,55 @@ SESSION_COOKIE_NAME = "resolveai_session"
 
 @st.cache_resource
 def get_session_cookie_component():
-    """Register a minimal component to set or clear the opaque session cookie."""
+    """Register a minimal bidirectional component to set, clear, or read the session cookie."""
     return st.components.v2.component(
         "resolveai_session_cookie",
         js="""
         export default function(component) {
-            const { data } = component;
+            const { data, setTriggerValue } = component;
             if (!data || !data.action) return;
-            const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+            const isHttps = window.location.protocol === 'https:';
+            const secure = isHttps ? '; Secure' : '';
+            let crossOriginFrame = false;
+            if (window.self !== window.top) {
+                try {
+                    crossOriginFrame = window.top.location.origin !== window.location.origin;
+                } catch (e) {
+                    crossOriginFrame = true;
+                }
+            }
+            const sameSite = (isHttps && crossOriginFrame)
+                ? '; SameSite=None; Partitioned'
+                : '; SameSite=Lax';
             if (data.action === 'set' && data.token) {
                 const maxAge = Number(data.max_age || 604800);
                 document.cookie = 'resolveai_session=' + encodeURIComponent(data.token)
-                    + '; Path=/; SameSite=Lax; Max-Age=' + maxAge + secure;
+                    + '; Path=/' + sameSite + '; Max-Age=' + maxAge + secure;
             } else if (data.action === 'clear') {
-                document.cookie = 'resolveai_session=; Path=/; SameSite=Lax; Max-Age=0' + secure;
+                document.cookie = 'resolveai_session=; Path=/' + sameSite + '; Max-Age=0' + secure;
+                if (sameSite !== '; SameSite=Lax') {
+                    document.cookie = 'resolveai_session=; Path=/; SameSite=Lax; Max-Age=0' + secure;
+                }
+            } else if (data.action === 'read' && typeof setTriggerValue === 'function') {
+                const nonce = String(data.nonce || '');
+                if (!nonce) return;
+                window.__resolveaiCookieReadNonces = window.__resolveaiCookieReadNonces || {};
+                if (window.__resolveaiCookieReadNonces[nonce]) return;
+                window.__resolveaiCookieReadNonces[nonce] = true;
+                let token = '';
+                const prefix = 'resolveai_session=';
+                const parts = document.cookie ? document.cookie.split(/;\\s*/) : [];
+                for (let i = 0; i < parts.length; i++) {
+                    if (parts[i].startsWith(prefix)) {
+                        try {
+                            token = decodeURIComponent(parts[i].slice(prefix.length));
+                        } catch (e) {
+                            token = '';
+                        }
+                        break;
+                    }
+                }
+                setTriggerValue('cookie', { nonce: nonce, token: token });
             }
         }
         """,
@@ -137,6 +174,7 @@ def clear_auth_session():
     for key in (
         "auth_user_id",
         "auth_session_token",
+        "cookie_read_nonce",
         "selected_ticket_id",
         "last_ticket_id",
         "last_analysis",
@@ -152,13 +190,15 @@ def clear_auth_session():
 
 def logout_current_user():
     """Revoke server-side session, clear session state, and remove browser cookie."""
+    cookie_token = st.context.cookies.get(SESSION_COOKIE_NAME)
     raw_token = (
         st.session_state.get("auth_session_token")
-        or st.context.cookies.get(SESSION_COOKIE_NAME)
+        or (cookie_token if isinstance(cookie_token, str) else None)
     )
     if raw_token:
         revoke_user_session(raw_token)
     clear_auth_session()
+    st.session_state["cookie_read_completed"] = True
     st.session_state["pending_cookie_sync"] = {"action": "clear"}
 
 
@@ -168,6 +208,7 @@ def _establish_user_session(user_id: int):
     clear_auth_session()
     st.session_state["auth_user_id"] = int(user_id)
     st.session_state["auth_session_token"] = token
+    st.session_state["cookie_read_completed"] = True
     st.session_state["pending_cookie_sync"] = {
         "action": "set",
         "token": token,
@@ -190,16 +231,64 @@ def _resolve_active_user():
         return None
 
     cookie_token = st.context.cookies.get(SESSION_COOKIE_NAME)
-    if cookie_token:
+    if isinstance(cookie_token, str) and cookie_token:
         user = validate_user_session(cookie_token)
         if user:
             st.session_state["auth_user_id"] = user["id"]
             st.session_state["auth_session_token"] = cookie_token
+            st.session_state["cookie_read_completed"] = True
             return user
         clear_auth_session()
+        st.session_state["cookie_read_completed"] = True
         if "pending_cookie_sync" not in st.session_state:
             st.session_state["pending_cookie_sync"] = {"action": "clear"}
     return None
+
+
+def _hydrate_session_from_browser_cookie() -> bool:
+    """Attempt a one-time client-side cookie read when server context lacked the cookie.
+
+    Returns True while waiting for the browser trigger response (caller stops before
+    rendering the login screen), or False when restoration finished or was skipped.
+    """
+    if st.session_state.get("auth_user_id") is not None:
+        return False
+    if st.session_state.get("cookie_read_completed"):
+        return False
+    if st.session_state.get("pending_cookie_sync"):
+        return False
+
+    nonce = st.session_state.get("cookie_read_nonce")
+    if not nonce:
+        nonce = secrets.token_urlsafe(12)
+        st.session_state["cookie_read_nonce"] = nonce
+
+    comp = get_session_cookie_component()
+    result = comp(
+        data={"action": "read", "nonce": nonce},
+        key="session_cookie_read",
+        on_cookie_change=lambda: None,
+    )
+
+    payload = result.get("cookie")
+    if payload is None or not isinstance(payload, dict) or payload.get("nonce") != nonce:
+        return True
+
+    st.session_state["cookie_read_completed"] = True
+    st.session_state.pop("cookie_read_nonce", None)
+
+    raw_token = payload.get("token")
+    if isinstance(raw_token, str) and raw_token:
+        user = validate_user_session(raw_token)
+        if user:
+            st.session_state["auth_user_id"] = int(user["id"])
+            st.session_state["auth_session_token"] = raw_token
+            st.rerun()
+        clear_auth_session()
+        st.session_state["cookie_read_completed"] = True
+        st.session_state["pending_cookie_sync"] = {"action": "clear"}
+
+    return False
 
 
 _preloaded_user = _resolve_active_user()
@@ -253,6 +342,14 @@ _LIGHT_THEME_VARS = """
     --pill-pos-bg: #ECFDF5;  --pill-pos-fg: #047857;  --pill-pos-bd: #A7F3D0;
     --pill-neu-bg: #F8FAFC;  --pill-neu-fg: #475569;  --pill-neu-bd: #E2E8F0;
     --pill-neg-bg: #FEF2F2;  --pill-neg-fg: #B91C1C;  --pill-neg-bd: #FECACA;
+    --trend-up: #059669;
+    --trend-warn: #D97706;
+    --trend-danger: #E11D48;
+    --prio-crit: #B91C1C;
+    --prio-high: #EF4444;
+    --prio-med: #2563EB;
+    --prio-low: #6B7280;
+    --shadow-sm: rgba(17, 24, 39, 0.04);
 """
 
 _DARK_THEME_VARS = """
@@ -292,6 +389,14 @@ _DARK_THEME_VARS = """
     --pill-pos-bg: #064E3B;  --pill-pos-fg: #6EE7B7;  --pill-pos-bd: #047857;
     --pill-neu-bg: #1E293B;  --pill-neu-fg: #CBD5E1;  --pill-neu-bd: #475569;
     --pill-neg-bg: #450A0A;  --pill-neg-fg: #FCA5A5;  --pill-neg-bd: #991B1B;
+    --trend-up: #34D399;
+    --trend-warn: #FBBF24;
+    --trend-danger: #FB7185;
+    --prio-crit: #F87171;
+    --prio-high: #FCA5A5;
+    --prio-med: #60A5FA;
+    --prio-low: #CBD5E1;
+    --shadow-sm: rgba(0, 0, 0, 0.25);
 """
 
 if active_theme == "Dark Mode":
@@ -301,6 +406,7 @@ elif active_theme == "Light Mode":
 else:
     _theme_vars_css = (
         f":root {{\n{_LIGHT_THEME_VARS}\n}}\n"
+        f"html, body, .stApp {{ color-scheme: light; }}\n"
         f"@media (prefers-color-scheme: dark) {{\n"
         f":root {{\n{_DARK_THEME_VARS}\n}}\n"
         f"html, body, .stApp {{ color-scheme: dark; }}\n"
@@ -313,25 +419,41 @@ st.markdown("""
 
 __THEME_VARS__
 
-/* Global reset & font */
-html, body, [class*="css"], .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
+/* Global font & canvas surface (scoped to root containers so nested widgets keep their own surface) */
+html, body, .stApp {
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+}
+
+html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
     background-color: var(--bg-canvas) !important;
     color: var(--text-primary) !important;
 }
 
 h1, h2, h3, h4, h5, h6,
+[data-testid="stMarkdownContainer"] h1,
+[data-testid="stMarkdownContainer"] h2,
+[data-testid="stMarkdownContainer"] h3,
+[data-testid="stMarkdownContainer"] h4,
 [data-testid="stMarkdownContainer"] p,
 [data-testid="stMarkdownContainer"] li,
 [data-testid="stMarkdownContainer"] strong,
+[data-testid="stMarkdownContainer"] code,
 [data-testid="stWidgetLabel"] label,
 [data-testid="stWidgetLabel"] p,
 [data-testid="stRadio"] label,
 [data-testid="stRadio"] p,
+[data-testid="stCheckbox"] label,
+[data-testid="stCheckbox"] label p,
 [data-testid="stCheckbox"] label span,
+[data-testid="stToggle"] label,
+[data-testid="stToggle"] label p,
 [data-testid="stToggle"] label span,
 [data-testid="stSpinner"] p {
     color: var(--text-primary) !important;
+}
+
+[data-testid="stMarkdownContainer"] a {
+    color: var(--accent-yellow-hover) !important;
 }
 
 button [data-testid="stMarkdownContainer"] p,
@@ -344,6 +466,17 @@ button span[data-testid="stIconMaterial"] {
     background-color: var(--bg-surface) !important;
     color: var(--text-primary) !important;
     border: 1px solid var(--border-hairline) !important;
+    box-shadow: 0 4px 12px var(--shadow-sm) !important;
+}
+
+[data-testid="stToast"] p,
+[data-testid="stToast"] span {
+    color: var(--text-primary) !important;
+}
+
+[data-testid="stToast"] button svg {
+    color: var(--text-secondary) !important;
+    fill: currentColor !important;
 }
 
 [data-testid="stCaptionContainer"] p {
@@ -358,13 +491,29 @@ button span[data-testid="stIconMaterial"] {
     color: var(--text-primary) !important;
 }
 
+[data-testid="stMetricDelta"],
+[data-testid="stMetricDelta"] div,
+[data-testid="stMetricDelta"] svg {
+    color: var(--text-secondary) !important;
+    fill: currentColor !important;
+}
+
+[data-testid="stTooltipIcon"] svg,
+[data-testid="stTooltipHoverTarget"] svg {
+    color: var(--text-muted) !important;
+    fill: currentColor !important;
+}
+
 [data-testid="stAlert"] {
     background-color: var(--bg-subtle) !important;
     border: 1px solid var(--border-hairline) !important;
     color: var(--text-primary) !important;
 }
 
-[data-testid="stAlert"] p {
+[data-testid="stAlert"] p,
+[data-testid="stAlert"] li,
+[data-testid="stAlert"] strong,
+[data-testid="stAlert"] span {
     color: var(--text-primary) !important;
 }
 
@@ -372,14 +521,18 @@ button span[data-testid="stIconMaterial"] {
     border-color: var(--border-hairline) !important;
 }
 
-.stTextInput input:disabled {
+.stTextInput input:disabled,
+.stTextArea textarea:disabled,
+.stNumberInput input:disabled {
     background-color: var(--bg-subtle) !important;
     color: var(--text-secondary) !important;
     -webkit-text-fill-color: var(--text-secondary) !important;
 }
 
-/* Dialogs & Popovers */
+/* Dialogs, Popovers, Tooltips & Vega Chart Tooltips */
 [data-testid="stDialog"] > div > div,
+[data-testid="stDialog"] div[role="dialog"],
+[data-testid="stDialog"] header,
 [data-baseweb="popover"] > div,
 [data-baseweb="menu"],
 ul[role="listbox"] {
@@ -388,15 +541,76 @@ ul[role="listbox"] {
     border-color: var(--border-hairline) !important;
 }
 
+[data-testid="stDialog"] header *,
+[data-testid="stDialog"] button[aria-label="Close"] svg {
+    color: var(--text-secondary) !important;
+    fill: currentColor !important;
+}
+
+[data-baseweb="tooltip"],
+[data-baseweb="tooltip"] > div,
+[role="tooltip"],
+[role="tooltip"] > div {
+    background-color: var(--bg-surface) !important;
+    color: var(--text-primary) !important;
+    border: 1px solid var(--border-hairline) !important;
+    box-shadow: 0 4px 12px var(--shadow-sm) !important;
+}
+
+[data-baseweb="tooltip"] *,
+[role="tooltip"] * {
+    color: var(--text-primary) !important;
+}
+
 ul[role="listbox"] li,
 [data-baseweb="menu"] li {
     background-color: var(--bg-surface) !important;
     color: var(--text-primary) !important;
 }
 
+ul[role="listbox"] li *,
+[data-baseweb="menu"] li * {
+    color: var(--text-primary) !important;
+}
+
 ul[role="listbox"] li:hover,
-[data-baseweb="menu"] li:hover {
+ul[role="listbox"] li[aria-selected="true"],
+[data-baseweb="menu"] li:hover,
+[data-baseweb="menu"] li[aria-selected="true"] {
     background-color: var(--bg-hover) !important;
+    color: var(--text-primary) !important;
+}
+
+#vg-tooltip-element,
+.vg-tooltip {
+    background-color: var(--bg-surface) !important;
+    color: var(--text-primary) !important;
+    border: 1px solid var(--border-hairline) !important;
+    box-shadow: 0 4px 12px var(--shadow-sm) !important;
+}
+
+#vg-tooltip-element td.key,
+.vg-tooltip td.key {
+    color: var(--text-secondary) !important;
+}
+
+#vg-tooltip-element td.value,
+.vg-tooltip td.value {
+    color: var(--text-primary) !important;
+}
+
+[data-testid="stVegaLiteChart"] svg.marks .role-axis-label text,
+[data-testid="stVegaLiteChart"] svg.marks .role-axis-title text,
+[data-testid="stVegaLiteChart"] svg.marks .role-legend-label text,
+[data-testid="stVegaLiteChart"] svg.marks .role-legend-title text,
+[data-testid="stVegaLiteChart"] svg.marks .role-title-text text {
+    fill: var(--text-secondary) !important;
+}
+
+[data-testid="stVegaLiteChart"] svg.marks .role-axis-grid path,
+[data-testid="stVegaLiteChart"] svg.marks .role-axis-domain path,
+[data-testid="stVegaLiteChart"] svg.marks .role-axis-tick path {
+    stroke: var(--border-hairline) !important;
 }
 
 /* Tabs */
@@ -518,12 +732,22 @@ footer {
 }
 
 .st-key-left_rail button[kind="primary"],
-.st-key-left_rail_collapsed button[kind="primary"] {
+.st-key-left_rail_collapsed button[kind="primary"],
+.st-key-left_rail button[kind="primary"]:hover,
+.st-key-left_rail_collapsed button[kind="primary"]:hover,
+.st-key-left_rail button[kind="primary"]:focus,
+.st-key-left_rail_collapsed button[kind="primary"]:focus {
     background: var(--bg-surface) !important;
     border: 1px solid var(--border-hairline) !important;
     color: var(--text-primary) !important;
     font-weight: 600 !important;
-    box-shadow: 0 1px 2px rgba(17, 24, 39, 0.04) !important;
+    box-shadow: 0 1px 2px var(--shadow-sm) !important;
+}
+
+.st-key-left_rail button[kind="primary"]:hover,
+.st-key-left_rail_collapsed button[kind="primary"]:hover {
+    background: var(--bg-hover) !important;
+    border-color: var(--border-hover) !important;
 }
 
 .st-key-left_rail_collapsed .rail-divider {
@@ -768,8 +992,13 @@ footer {
 .st-key-new_ticket_btn button:hover,
 .st-key-submit_page_btn button:hover,
 .st-key-dialog_submit_btn button:hover,
-.stFormSubmitButton button:hover {
+.stFormSubmitButton button:hover,
+.st-key-new_ticket_btn button:focus,
+.st-key-submit_page_btn button:focus,
+.st-key-dialog_submit_btn button:focus,
+.stFormSubmitButton button:focus {
     background-color: var(--accent-yellow-hover) !important;
+    color: #111827 !important;
     border-color: #CA8A04 !important;
 }
 
@@ -809,20 +1038,59 @@ footer {
 }
 
 .st-key-save_status_btn button:hover,
-.stButton button[kind="primary"]:hover {
+.stButton button[kind="primary"]:hover,
+.st-key-save_status_btn button:focus,
+.stButton button[kind="primary"]:focus {
     background-color: var(--btn-dark-hover) !important;
+    color: var(--btn-dark-text) !important;
     border-color: var(--btn-dark-hover) !important;
 }
 
 /* Inputs & Selectboxes */
+.stTextInput div[data-baseweb="input"],
+.stTextInput div[data-baseweb="base-input"],
+.stNumberInput div[data-baseweb="input"],
+.stNumberInput div[data-baseweb="base-input"],
+.stTextArea div[data-baseweb="textarea"],
+.stTextArea div[data-baseweb="base-input"],
 .stTextInput input,
 .stNumberInput input,
 .stTextArea textarea {
     background-color: var(--bg-input) !important;
     color: var(--text-primary) !important;
+    caret-color: var(--text-primary) !important;
+    border-color: var(--border-input) !important;
+}
+
+.stTextInput input,
+.stNumberInput input,
+.stTextArea textarea {
     border: 1px solid var(--border-input) !important;
     border-radius: 8px !important;
     font-size: 13px !important;
+}
+
+.stTextInput input:-webkit-autofill,
+.stTextInput input:-webkit-autofill:hover,
+.stTextInput input:-webkit-autofill:focus {
+    -webkit-text-fill-color: var(--text-primary) !important;
+    -webkit-box-shadow: 0 0 0 1000px var(--bg-input) inset !important;
+    transition: background-color 5000s ease-in-out 0s;
+}
+
+[data-testid="stTextInput"] button,
+[data-testid="stNumberInput"] button,
+[data-testid="stNumberInputStepDown"],
+[data-testid="stNumberInputStepUp"] {
+    background-color: transparent !important;
+    color: var(--text-secondary) !important;
+    border-color: var(--border-input) !important;
+}
+
+[data-testid="stTextInput"] button svg,
+[data-testid="stNumberInput"] button svg {
+    color: var(--text-secondary) !important;
+    fill: currentColor !important;
 }
 
 .stTextInput input {
@@ -851,10 +1119,22 @@ footer {
     color: var(--text-primary) !important;
 }
 
+[data-testid="stSelectbox"] div[data-baseweb="select"][aria-disabled="true"] > div {
+    background-color: var(--bg-subtle) !important;
+    color: var(--text-secondary) !important;
+}
+
+[data-testid="stSelectbox"] div[data-baseweb="select"] input,
+[data-testid="stSelectbox"] div[data-baseweb="select"] div,
 [data-testid="stSelectbox"] div[data-baseweb="select"] span,
 [data-testid="stSelectbox"] div[data-baseweb="select"] svg {
     color: var(--text-primary) !important;
     fill: var(--text-secondary) !important;
+}
+
+[data-testid="stSelectbox"] div[data-baseweb="select"][aria-disabled="true"] span,
+[data-testid="stSelectbox"] div[data-baseweb="select"][aria-disabled="true"] div {
+    color: var(--text-secondary) !important;
 }
 
 /* Segmented Control */
@@ -921,17 +1201,17 @@ footer {
 }
 
 .kpi-trend-up {
-    color: #059669;
+    color: var(--trend-up);
     font-weight: 600;
 }
 
 .kpi-trend-warn {
-    color: #D97706;
+    color: var(--trend-warn);
     font-weight: 600;
 }
 
 .kpi-trend-danger {
-    color: #E11D48;
+    color: var(--trend-danger);
     font-weight: 600;
 }
 
@@ -1128,10 +1408,10 @@ footer {
     font-size: 12.5px;
 }
 
-.prio-crit { color: #B91C1C; font-weight: 800; }
-.prio-high { color: #EF4444; font-weight: 700; }
-.prio-med  { color: #2563EB; font-weight: 700; }
-.prio-low  { color: #9CA3AF; font-weight: 700; }
+.prio-crit { color: var(--prio-crit); font-weight: 800; }
+.prio-high { color: var(--prio-high); font-weight: 700; }
+.prio-med  { color: var(--prio-med); font-weight: 700; }
+.prio-low  { color: var(--prio-low); font-weight: 700; }
 
 .avatar-cell {
     display: inline-flex;
@@ -1759,6 +2039,65 @@ def render_tickets_table(
         st.markdown(table_html, unsafe_allow_html=True)
 
 
+def render_summary_table(df_rows: pd.DataFrame):
+    """Render a compact summary DataFrame using theme-aware HTML table styles."""
+    if df_rows is None or df_rows.empty:
+        return
+    headers_html = "".join(f"<th>{html.escape(str(col))}</th>" for col in df_rows.columns)
+    body_rows = []
+    for _, r in df_rows.iterrows():
+        cells = "".join(f"<td>{html.escape(str(r[col]))}</td>" for col in df_rows.columns)
+        body_rows.append(f"<tr>{cells}</tr>")
+    st.markdown(
+        '<div class="tickets-table-wrap">'
+        '<table class="tickets-table">'
+        f'<thead><tr>{headers_html}</tr></thead>'
+        f'<tbody>{"".join(body_rows)}</tbody>'
+        '</table>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_themed_bar_chart(df_chart: pd.DataFrame, x_col: str, y_col: str, bar_color: str, height: int = 230):
+    """Render an Altair SVG bar chart whose axes, gridlines, and tooltips respect the active theme."""
+    if df_chart is None or df_chart.empty:
+        st.caption("No chart data available.")
+        return
+    is_dark = active_theme == "Dark Mode"
+    label_color = "#E5E7EB" if is_dark else "#374151"
+    title_color = "#FFFFFF" if is_dark else "#111827"
+    grid_color = "#334155" if is_dark else "#EAECEF"
+    domain_color = "#475569" if is_dark else "#D1D5DB"
+
+    chart = (
+        alt.Chart(df_chart, usermeta={"embedOptions": {"renderer": "svg"}})
+        .mark_bar(color=bar_color, cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
+        .encode(
+            x=alt.X(
+                f"{x_col}:N",
+                sort=None,
+                axis=alt.Axis(labelAngle=-25, labelLimit=140, title=x_col),
+            ),
+            y=alt.Y(f"{y_col}:Q", axis=alt.Axis(tickMinStep=1, title=y_col)),
+            tooltip=[alt.Tooltip(f"{x_col}:N", title=x_col), alt.Tooltip(f"{y_col}:Q", title=y_col)],
+        )
+        .properties(height=height, background="transparent")
+        .configure_view(strokeOpacity=0, fill="transparent")
+        .configure_axis(
+            labelColor=label_color,
+            titleColor=title_color,
+            gridColor=grid_color,
+            domainColor=domain_color,
+            tickColor=domain_color,
+            labelFontSize=11,
+            titleFontSize=12,
+        )
+        .configure_legend(labelColor=label_color, titleColor=title_color)
+    )
+    st.altair_chart(chart, width="stretch", theme=None)
+
+
 def _parse_stored_recommendations(raw_val) -> dict | None:
     if not raw_val or not isinstance(raw_val, str):
         return None
@@ -2203,6 +2542,8 @@ current_user = _preloaded_user
 if not current_user:
     if st.session_state.get("auth_user_id") is not None:
         logout_current_user()
+    if _hydrate_session_from_browser_cookie():
+        st.stop()
     render_auth_screen()
     st.stop()
 
@@ -2933,32 +3274,47 @@ with main_col:
                         unsafe_allow_html=True,
                     )
 
-                st.dataframe(
-                    pd.DataFrame(sla_stats["by_priority"]),
-                    hide_index=True,
-                    use_container_width=True,
-                )
+                render_summary_table(pd.DataFrame(sla_stats["by_priority"]))
 
             st.write("")
             ch1, ch2, ch3 = st.columns(3, gap="medium")
             with ch1:
                 with st.container(border=True):
                     st.markdown("**Tickets by category**")
-                    cat_counts = df_all["Category"].value_counts().rename_axis("Category")
-                    st.bar_chart(cat_counts, color="#FACC15")
+                    cat_df = (
+                        df_all["Category"]
+                        .value_counts()
+                        .rename_axis("Category")
+                        .reset_index(name="Count")
+                    )
+                    render_themed_bar_chart(cat_df, "Category", "Count", "#FACC15")
 
             with ch2:
                 with st.container(border=True):
                     st.markdown("**Customer sentiment**")
-                    sent_counts = df_all["Sentiment"].value_counts().rename_axis("Sentiment")
-                    sent_color = "#111827" if active_theme == "Light Mode" else "#60A5FA"
-                    st.bar_chart(sent_counts, color=sent_color)
+                    sent_df = (
+                        df_all["Sentiment"]
+                        .value_counts()
+                        .rename_axis("Sentiment")
+                        .reset_index(name="Count")
+                    )
+                    sent_color = (
+                        "#111827"
+                        if active_theme == "Light Mode"
+                        else ("#60A5FA" if active_theme == "Dark Mode" else "#3B82F6")
+                    )
+                    render_themed_bar_chart(sent_df, "Sentiment", "Count", sent_color)
 
             with ch3:
                 with st.container(border=True):
                     st.markdown("**SLA status breakdown**")
-                    sla_counts = df_all["SLA Status"].value_counts().rename_axis("SLA Status")
-                    st.bar_chart(sla_counts, color="#EF4444")
+                    sla_df = (
+                        df_all["SLA Status"]
+                        .value_counts()
+                        .rename_axis("SLA Status")
+                        .reset_index(name="Count")
+                    )
+                    render_themed_bar_chart(sla_df, "SLA Status", "Count", "#EF4444")
 
             st.write("")
             st.markdown("**Recent tickets**")
@@ -3202,12 +3558,9 @@ with main_col:
                             for cl in clusters
                         ]
                         freq_df = pd.DataFrame(freq_rows)
-                        st.bar_chart(
-                            freq_df.set_index("Cluster")[["Complaints"]],
-                            color="#FACC15",
-                        )
-                        st.dataframe(freq_df, hide_index=True, use_container_width=True)
-
+                        render_themed_bar_chart(freq_df, "Cluster", "Complaints", "#FACC15", height=220)
+                        render_summary_table(freq_df)
+ 
                 with ov_right:
                     with st.container(border=True):
                         st.markdown(
